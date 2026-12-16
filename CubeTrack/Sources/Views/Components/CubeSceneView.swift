@@ -4,6 +4,8 @@ import SwiftUI
 struct CubeSceneView: UIViewRepresentable {
     let state: CubeState
     var lastMove: CubeMove? = nil
+    var activeFrontFace: CubeFace = .front
+    var tiltEuler: (pitch: Float, yaw: Float, roll: Float) = (0, 0, 0)
     var allowsCameraControl: Bool = true
 
     func makeCoordinator() -> Coordinator {
@@ -23,7 +25,7 @@ struct CubeSceneView: UIViewRepresentable {
         let cameraNode = SCNNode()
         cameraNode.camera = SCNCamera()
         cameraNode.camera?.fieldOfView = 36
-        cameraNode.position = SCNVector3(4.2, 3.6, 5.2)
+        cameraNode.position = SCNVector3(3.2, 2.8, 5.8)
         cameraNode.look(at: SCNVector3Zero)
         scene.rootNode.addChildNode(cameraNode)
 
@@ -40,6 +42,10 @@ struct CubeSceneView: UIViewRepresentable {
 
     func updateUIView(_ uiView: SCNView, context: Context) {
         uiView.allowsCameraControl = allowsCameraControl
+
+        // Smoothly mirror real-life cube face orientation + 3D perspective tilt
+        context.coordinator.updateOrientation(frontFace: activeFrontFace, tilt: tiltEuler)
+
         guard context.coordinator.lastRenderedState != state else { return }
 
         if let move = lastMove {
@@ -54,6 +60,31 @@ struct CubeSceneView: UIViewRepresentable {
         var cubeRoot: SCNNode?
         var lastRenderedState: CubeState?
         private var cubieNodes: [SCNNode] = []
+
+        func updateOrientation(frontFace: CubeFace, tilt: (pitch: Float, yaw: Float, roll: Float)) {
+            guard let cubeRoot else { return }
+            let base: SCNVector3
+            switch frontFace {
+            case .front: base = SCNVector3(0, 0, 0)
+            case .right: base = SCNVector3(0, -Float.pi / 2, 0)
+            case .back: base = SCNVector3(0, Float.pi, 0)
+            case .left: base = SCNVector3(0, Float.pi / 2, 0)
+            case .up: base = SCNVector3(Float.pi / 2, 0, 0)
+            case .down: base = SCNVector3(-Float.pi / 2, 0, 0)
+            }
+
+            let target = SCNVector3(
+                base.x + tilt.pitch * 0.6,
+                base.y + tilt.yaw * 0.6,
+                base.z + tilt.roll * 0.5
+            )
+
+            SCNTransaction.begin()
+            SCNTransaction.animationDuration = 0.16
+            SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: .easeOut)
+            cubeRoot.eulerAngles = target
+            SCNTransaction.commit()
+        }
 
         func rebuildCubies(with state: CubeState) {
             guard let cubeRoot else { return }

@@ -47,11 +47,45 @@ struct CubeQuad: Equatable {
         )
     }
 
+    /// True 3D perspective homography mapping unit square (u, v) in [0, 1]^2 onto the 4 quad corners.
     func point(u: CGFloat, v: CGFloat) -> CGPoint {
-        let topX = topLeft.x + (topRight.x - topLeft.x) * u
-        let topY = topLeft.y + (topRight.y - topLeft.y) * u
-        let botX = bottomLeft.x + (bottomRight.x - bottomLeft.x) * u
-        let botY = bottomLeft.y + (bottomRight.y - bottomLeft.y) * u
+        let x0 = topLeft.x, y0 = topLeft.y
+        let x1 = topRight.x, y1 = topRight.y
+        let x2 = bottomRight.x, y2 = bottomRight.y
+        let x3 = bottomLeft.x, y3 = bottomLeft.y
+
+        let dx1 = x1 - x2
+        let dx2 = x3 - x2
+        let dx3 = x0 - x1 + x2 - x3
+        let dy1 = y1 - y2
+        let dy2 = y3 - y2
+        let dy3 = y0 - y1 + y2 - y3
+
+        let det = dx1 * dy2 - dx2 * dy1
+        if abs(det) > 1e-6 {
+            let g = (dx3 * dy2 - dx2 * dy3) / det
+            let h = (dx1 * dy3 - dx3 * dy1) / det
+            let a = x1 - x0 + g * x1
+            let b = x3 - x0 + h * x3
+            let c = x0
+            let d = y1 - y0 + g * y1
+            let e = y3 - y0 + h * y3
+            let f = y0
+
+            let denom = g * u + h * v + 1.0
+            if abs(denom) > 1e-6 {
+                return CGPoint(
+                    x: (a * u + b * v + c) / denom,
+                    y: (d * u + e * v + f) / denom
+                )
+            }
+        }
+
+        // Fallback bilinear interpolation
+        let topX = x0 + (x1 - x0) * u
+        let topY = y0 + (y1 - y0) * u
+        let botX = x3 + (x2 - x3) * u
+        let botY = y3 + (y2 - y3) * u
         return CGPoint(
             x: topX + (botX - topX) * v,
             y: topY + (botY - topY) * v
@@ -86,6 +120,58 @@ struct CubeQuad: Equatable {
         let maxY = max(topLeft.y, topRight.y, bottomLeft.y, bottomRight.y)
         return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
+
+    /// Estimates subtle 3D tilt (roll, pitch, yaw) from perspective foreshortening of the quad.
+    func estimatedTiltEuler(frameWidth: CGFloat, frameHeight: CGFloat) -> (pitch: Float, yaw: Float, roll: Float) {
+        let dx = (topRight.x - topLeft.x) * frameWidth
+        let dy = (topRight.y - topLeft.y) * frameHeight
+        let roll = -Float(atan2(dy, dx))
+
+        let topLen = hypot((topRight.x - topLeft.x) * frameWidth, (topRight.y - topLeft.y) * frameHeight)
+        let botLen = hypot((bottomRight.x - bottomLeft.x) * frameWidth, (bottomRight.y - bottomLeft.y) * frameHeight)
+        let leftLen = hypot((bottomLeft.x - topLeft.x) * frameWidth, (bottomLeft.y - topLeft.y) * frameHeight)
+        let rightLen = hypot((bottomRight.x - topRight.x) * frameWidth, (bottomRight.y - topRight.y) * frameHeight)
+
+        let pitch = Float((botLen - topLen) / max(1, botLen + topLen)) * 1.4
+        let yaw = Float((rightLen - leftLen) / max(1, rightLen + leftLen)) * 1.4
+        return (
+            max(-0.45, min(0.45, pitch)),
+            max(-0.45, min(0.45, yaw)),
+            max(-0.60, min(0.60, roll))
+        )
+    }
+}
+
+struct LABColor {
+    let l: Double
+    let a: Double
+    let b: Double
+
+    static func fromRGB(r: Double, g: Double, b: Double) -> LABColor {
+        func linearize(_ c: Double) -> Double {
+            c <= 0.04045 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4)
+        }
+        let rl = linearize(r)
+        let gl = linearize(g)
+        let bl = linearize(b)
+
+        let x = (rl * 0.4124564 + gl * 0.3575761 + bl * 0.1804375) / 0.95047
+        let y = (rl * 0.2126729 + gl * 0.7151522 + bl * 0.0721750) / 1.00000
+        let z = (rl * 0.0193339 + gl * 0.1191920 + bl * 0.9503041) / 1.08883
+
+        func f(_ t: Double) -> Double {
+            t > 0.008856 ? pow(t, 1.0 / 3.0) : (7.787 * t + 16.0 / 116.0)
+        }
+        let fx = f(x)
+        let fy = f(y)
+        let fz = f(z)
+
+        return LABColor(
+            l: 116.0 * fy - 16.0,
+            a: 500.0 * (fx - fy),
+            b: 200.0 * (fy - fz)
+        )
+    }
 }
 
 final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
@@ -99,6 +185,8 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
     @Published var activeHandCount = 0
     @Published var autoFollowCube = true
     @Published var isFrontCamera = false
+    @Published var activeFrontFace: CubeFace = .front
+    @Published var cubeTiltEuler: (pitch: Float, yaw: Float, roll: Float) = (0, 0, 0)
 
     let session = AVCaptureSession()
     private let videoQueue = DispatchQueue(label: "com.3nderdev.cubetrack.video", qos: .userInteractive)
@@ -110,7 +198,7 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
 
     private lazy var contourRequest: VNDetectContoursRequest = {
         let req = VNDetectContoursRequest()
-        req.contrastAdjustment = 1.6
+        req.contrastAdjustment = 1.65
         req.detectsDarkOnLight = true
         req.maximumImageDimension = 320
         return req
@@ -122,7 +210,6 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
         return req
     }()
 
-    // State accessed on videoQueue / guarded by stateLock
     private var trackedCubeState: CubeState = .solved
     private var trackingActive = false
     private var lastConfirmedFace: [CubeColor]?
@@ -140,8 +227,8 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
     private var latestHandCount = 0
     private var followCubeEnabled = true
 
-    private var calibratedRGB: [CubeColor: (r: Double, g: Double, b: Double)] = [:]
-    private var latestCenterSampleRGB: (r: Double, g: Double, b: Double) = (1, 1, 1)
+    private var calibratedLAB: [CubeColor: LABColor] = [:]
+    private var latestCenterLAB = LABColor(l: 95, a: 0, b: 0)
 
     private let stateLock = NSLock()
 
@@ -200,9 +287,11 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
             let nextPosition: AVCaptureDevice.Position = (self.currentPosition == .back) ? .front : .back
             self.currentPosition = nextPosition
             self.configureSession(position: nextPosition)
+            self.stateLock.lock()
             self.lastConfirmedFace = nil
             self.candidateFace = nil
             self.candidateStreak = 0
+            self.stateLock.unlock()
             DispatchQueue.main.async {
                 self.isFrontCamera = (nextPosition == .front)
             }
@@ -223,13 +312,13 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
 
     func calibrateCenterColor(for face: CubeFace) {
         stateLock.lock()
-        calibratedRGB[face.defaultColor] = latestCenterSampleRGB
+        calibratedLAB[face.defaultColor] = latestCenterLAB
         stateLock.unlock()
     }
 
     func clearCalibration() {
         stateLock.lock()
-        calibratedRGB.removeAll()
+        calibratedLAB.removeAll()
         stateLock.unlock()
     }
 
@@ -244,6 +333,7 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
             self.autoFollowCube = enabled
             if !enabled {
                 self.trackedQuad = .defaultSquare
+                self.cubeTiltEuler = (0, 0, 0)
             }
         }
     }
@@ -252,7 +342,6 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
         session.beginConfiguration()
         session.sessionPreset = .hd1280x720
 
-        // Remove existing inputs
         for existing in session.inputs {
             session.removeInput(existing)
         }
@@ -323,12 +412,11 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
 
         stateLock.lock()
         let shouldFollow = followCubeEnabled
-        let calibration = calibratedRGB
+        let calibration = calibratedLAB
         let isTracking = trackingActive
         let currentState = trackedCubeState
         stateLock.unlock()
 
-        // 1. Karpathy-style 3D tilted contour-lattice localization & hand pose on alternating frames
         if totalFrameIndex % 3 == 0, shouldFollow {
             detectCube3DQuad(in: pixelBuffer, frameWidth: width, frameHeight: height, now: now)
         } else if totalFrameIndex % 3 == 1 {
@@ -344,22 +432,22 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         let currentHandCount = latestHandCount
         let boundsRect = activeQuad.boundingRect
 
-        // 2. Compute per-cell hand occlusion and hand-side bias
         let occludedCells = Self.computeOccludedCells(handPoints: currentHands, cubeRect: boundsRect)
         let handBias = Self.computeHandBias(handPoints: currentHands, cubeRect: boundsRect)
 
-        // 3. Sample 3x3 stickers inside the 3D perspective quad (logo-safe peripheral sampling)
-        let (sampledFace, centerRGB) = Self.sampleQuadGridColors(
+        let (sampledFace, centerLAB) = Self.sampleQuadGridColors(
             from: pixelBuffer,
             quad: activeQuad,
             calibration: calibration
         )
 
         stateLock.lock()
-        latestCenterSampleRGB = centerRGB
+        latestCenterLAB = centerLAB
         stateLock.unlock()
 
-        // 4. Temporal debouncing (2 agreeing frames for snappy live response)
+        let detectedFrontFace = CubeFace.allCases.first { currentState.faceStickers($0)[4] == sampledFace[4] } ?? .front
+        let tiltEuler = shouldFollow ? activeQuad.estimatedTiltEuler(frameWidth: width, frameHeight: height) : (Float(0), Float(0), Float(0))
+
         var detectedMove: CubeMove?
         if sampledFace == candidateFace {
             candidateStreak += 1
@@ -368,17 +456,15 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             candidateStreak = 1
         }
 
-        if candidateStreak >= 2 {
+        if candidateStreak >= 4 {
             let stableFace = sampledFace
             if isTracking {
-                if let previous = lastConfirmedFace, previous != stableFace, (now - lastMoveTimestamp) > 0.14 {
+                if let previous = lastConfirmedFace, previous != stableFace, (now - lastMoveTimestamp) > 0.18 {
                     if previous[4] != stableFace[4] {
-                        // Whole-cube rotation changed the center sticker: re-anchor cleanly
                         lastConfirmedFace = stableFace
-                    } else if let move = Self.matchMove(
+                    } else if let move = Self.matchMoveStrict(
                         from: currentState,
                         observedFace: stableFace,
-                        previousFace: previous,
                         occludedCells: occludedCells,
                         handBias: handBias
                     ) {
@@ -410,6 +496,8 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             self.isCubeDetected = cubeFound
             self.handPoints = currentHands
             self.activeHandCount = currentHandCount
+            self.activeFrontFace = detectedFrontFace
+            self.cubeTiltEuler = tiltEuler
             if let fps = computedFPS {
                 self.currentFPS = fps
             }
@@ -419,11 +507,12 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         }
     }
 
-    // MARK: - 3D Tilted Contour-Lattice Detection
+    // MARK: - Coplanar 3x3 Contour-Lattice Detection
 
     private struct TileContour {
         let box: CGRect
         let points: [CGPoint]
+        let aspect: CGFloat
     }
 
     private func detectCube3DQuad(in pixelBuffer: CVPixelBuffer, frameWidth: CGFloat, frameHeight: CGFloat, now: CFTimeInterval) {
@@ -436,20 +525,20 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             collectStickerContours(from: obs.topLevelContours, frameWidth: frameWidth, frameHeight: frameHeight, into: &tiles)
             guard tiles.count >= 5 else { return }
 
-            // Cluster equal-sized tiles into a 3x3 lattice
             var bestCluster: [TileContour] = []
             var bestScore: CGFloat = -1
 
             for seed in tiles {
-                let maxSpanX = seed.box.width * 3.8
-                let maxSpanY = seed.box.height * 3.8
+                let maxSpanX = seed.box.width * 3.6
+                let maxSpanY = seed.box.height * 3.6
                 let cluster = tiles.filter { other in
                     let sizeRatio = other.box.width / max(0.001, seed.box.width)
+                    let aspectDiff = abs(other.aspect - seed.aspect)
                     let dx = abs(other.box.midX - seed.box.midX)
                     let dy = abs(other.box.midY - seed.box.midY)
-                    return sizeRatio >= 0.65 && sizeRatio <= 1.50 && dx <= maxSpanX && dy <= maxSpanY
+                    return sizeRatio >= 0.72 && sizeRatio <= 1.38 && aspectDiff <= 0.35 && dx <= maxSpanX && dy <= maxSpanY
                 }
-                guard cluster.count >= 5 else { continue }
+                guard cluster.count >= 5 && cluster.count <= 12 else { continue }
 
                 let minX = cluster.map(\.box.minX).min() ?? 0
                 let maxX = cluster.map(\.box.maxX).max() ?? 0
@@ -457,9 +546,11 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                 let maxY = cluster.map(\.box.maxY).max() ?? 0
                 let tilesWide = (maxX - minX) / max(0.001, seed.box.width)
                 let tilesHigh = (maxY - minY) / max(0.001, seed.box.height)
-                guard tilesWide >= 2.2 && tilesWide <= 4.1 && tilesHigh >= 2.2 && tilesHigh <= 4.1 else { continue }
+                guard tilesWide >= 2.3 && tilesWide <= 3.9 && tilesHigh >= 2.3 && tilesHigh <= 3.9 else { continue }
 
-                let score = CGFloat(cluster.count) * 10.0 - abs(tilesWide - 3.0) * 3.0 - abs(tilesHigh - 3.0) * 3.0
+                let clusterCenter = CGPoint(x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5)
+                let distPenalty = hypot(clusterCenter.x - smoothedQuad.center.x, clusterCenter.y - smoothedQuad.center.y) * 12.0
+                let score = CGFloat(cluster.count) * 10.0 - abs(tilesWide - 3.0) * 4.0 - abs(tilesHigh - 3.0) * 4.0 - distPenalty
                 if score > bestScore {
                     bestScore = score
                     bestCluster = cluster
@@ -468,7 +559,6 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
 
             guard !bestCluster.isEmpty else { return }
 
-            // Fit a true 3D-tilted 4-corner quad using extremal projections across all contour points
             let allPoints = bestCluster.flatMap(\.points)
             guard !allPoints.isEmpty else { return }
 
@@ -492,13 +582,13 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             }
             pendingQuad = candidate
 
-            if candidate.maxCornerDelta(to: smoothedQuad) < 0.014 {
+            if candidate.maxCornerDelta(to: smoothedQuad) < 0.015 {
                 lastCubeDetectionTime = now
                 return
             }
 
             stateLock.lock()
-            smoothedQuad = smoothedQuad.interpolated(toward: candidate, alpha: 0.22)
+            smoothedQuad = smoothedQuad.interpolated(toward: candidate, alpha: 0.20)
             stateLock.unlock()
             lastCubeDetectionTime = now
         } catch {
@@ -522,9 +612,8 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             let relSize = pxW / minDim
             let aspect = pxW / max(1, pxH)
 
-            if relSize >= 0.06 && relSize <= 0.24 && aspect >= 0.60 && aspect <= 1.65 {
+            if relSize >= 0.06 && relSize <= 0.24 && aspect >= 0.62 && aspect <= 1.60 {
                 let rect = CGRect(x: bb.minX, y: 1.0 - bb.maxY, width: bb.width, height: bb.height)
-                // Downsample contour points (max ~8 points per tile) for fast extremal corner fitting
                 let rawPts = contour.normalizedPoints
                 let step = max(1, rawPts.count / 8)
                 var pts: [CGPoint] = []
@@ -532,7 +621,7 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                     let p = rawPts[idx]
                     pts.append(CGPoint(x: CGFloat(p.x), y: 1.0 - CGFloat(p.y)))
                 }
-                output.append(TileContour(box: rect, points: pts))
+                output.append(TileContour(box: rect, points: pts, aspect: aspect))
             }
             if !contour.childContours.isEmpty {
                 collectStickerContours(from: contour.childContours, frameWidth: frameWidth, frameHeight: frameHeight, into: &output, depth: depth + 1)
@@ -604,12 +693,9 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         return .bottom
     }
 
-    // MARK: - Responsive Move Matching
-
-    private static func matchMove(
+    private static func matchMoveStrict(
         from state: CubeState,
         observedFace: [CubeColor],
-        previousFace: [CubeColor],
         occludedCells: [Bool],
         handBias: HandRegionBias
     ) -> CubeMove? {
@@ -618,43 +704,32 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             return nil
         }
 
-        for rot in 0..<4 {
-            let current = state.faceStickers(targetFace, rotatedCW: rot)
-            if mismatches(between: current, and: observedFace, occluded: occludedCells) == 0 {
-                return nil
-            }
+        let currentMismatches = mismatches(between: state.faceStickers(targetFace), and: observedFace, occluded: occludedCells)
+        if currentMismatches == 0 {
+            return nil
         }
-
-        let changedCount = (0..<9).filter { !occludedCells[$0] && observedFace[$0] != previousFace[$0] }.count
-        guard changedCount >= 2 else { return nil }
 
         var bestMove: CubeMove?
         var bestScore = -1000
         let visibleCount = occludedCells.filter { !$0 }.count
 
         for move in CubeMove.allCases {
-            let nextState = state.applying(move)
-            for rot in 0..<4 {
-                let candidate = nextState.faceStickers(targetFace, rotatedCW: rot)
-                let bad = mismatches(between: candidate, and: observedFace, occluded: occludedCells)
+            let candidate = state.applying(move).faceStickers(targetFace)
+            let bad = mismatches(between: candidate, and: observedFace, occluded: occludedCells)
 
-                // Allow up to 2 mismatches if >= 7 cells are visible (handles lighting/edge glare during fast turns)
-                guard bad == 0 || (bad <= 2 && visibleCount >= 7) else { continue }
+            guard bad == 0 || (bad == 1 && visibleCount >= 8) else { continue }
 
-                var score = (9 - bad) * 10
-                if rot == 0 { score += 4 }
+            var score = (9 - bad) * 10
+            switch (handBias, move.face) {
+            case (.right, .right), (.left, .left), (.top, .up), (.bottom, .down):
+                score += 3
+            default:
+                break
+            }
 
-                switch (handBias, move.face) {
-                case (.right, .right), (.left, .left), (.top, .up), (.bottom, .down):
-                    score += 3
-                default:
-                    break
-                }
-
-                if score > bestScore {
-                    bestScore = score
-                    bestMove = move
-                }
+            if score > bestScore {
+                bestScore = score
+                bestMove = move
             }
         }
 
@@ -669,18 +744,18 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         return count
     }
 
-    // MARK: - Quad Sampling (Logo-Safe)
+    // MARK: - CIE LAB Quad Sampling (Logo-Safe)
 
     private static func sampleQuadGridColors(
         from pixelBuffer: CVPixelBuffer,
         quad: CubeQuad,
-        calibration: [CubeColor: (r: Double, g: Double, b: Double)]
-    ) -> (colors: [CubeColor], centerRGB: (r: Double, g: Double, b: Double)) {
+        calibration: [CubeColor: LABColor]
+    ) -> (colors: [CubeColor], centerLAB: LABColor) {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
         guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else {
-            return (Array(repeating: .white, count: 9), (1, 1, 1))
+            return (Array(repeating: .white, count: 9), LABColor(l: 95, a: 0, b: 0))
         }
 
         let width = CVPixelBufferGetWidth(pixelBuffer)
@@ -690,7 +765,7 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
 
         var result: [CubeColor] = []
         result.reserveCapacity(9)
-        var centerSampleRGB: (r: Double, g: Double, b: Double) = (1, 1, 1)
+        var centerSampleLAB = LABColor(l: 95, a: 0, b: 0)
 
         for row in 0..<3 {
             for col in 0..<3 {
@@ -748,31 +823,33 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                 let gFinal = topTwo.map(\.g).reduce(0, +) / Double(topTwo.count)
                 let bFinal = topTwo.map(\.b).reduce(0, +) / Double(topTwo.count)
 
+                let lab = LABColor.fromRGB(r: rFinal, g: gFinal, b: bFinal)
                 if row == 1 && col == 1 {
-                    centerSampleRGB = (rFinal, gFinal, bFinal)
+                    centerSampleLAB = lab
                 }
 
-                result.append(classifyRGB(r: rFinal, g: gFinal, b: bFinal, calibration: calibration))
+                result.append(classifyColor(r: rFinal, g: gFinal, b: bFinal, lab: lab, calibration: calibration))
             }
         }
 
-        return (result, centerSampleRGB)
+        return (result, centerSampleLAB)
     }
 
-    private static func classifyRGB(
+    private static func classifyColor(
         r: Double,
         g: Double,
         b: Double,
-        calibration: [CubeColor: (r: Double, g: Double, b: Double)]
+        lab: LABColor,
+        calibration: [CubeColor: LABColor]
     ) -> CubeColor {
         if calibration.count == 6 {
             var bestColor: CubeColor = .white
             var bestDist = Double.greatestFiniteMagnitude
             for (color, ref) in calibration {
-                let dr = r - ref.r
-                let dg = g - ref.g
-                let db = b - ref.b
-                let dist = 2.0 * dr * dr + 4.0 * dg * dg + 3.0 * db * db
+                let dL = lab.l - ref.l
+                let da = lab.a - ref.a
+                let db = lab.b - ref.b
+                let dist = 0.25 * dL * dL + da * da + db * db
                 if dist < bestDist {
                     bestDist = dist
                     bestColor = color
@@ -781,14 +858,14 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             return bestColor
         }
 
+        if lab.l > 55 && hypot(lab.a, lab.b) < 22 {
+            return .white
+        }
+
         let maxC = max(r, g, b)
         let minC = min(r, g, b)
         let delta = maxC - minC
         let saturation = maxC > 0.001 ? (delta / maxC) : 0.0
-
-        if (saturation < 0.28 && maxC > 0.38) || (minC > 0.45 && saturation < 0.36) {
-            return .white
-        }
 
         var hue: Double = 0
         if delta > 0.0001 {

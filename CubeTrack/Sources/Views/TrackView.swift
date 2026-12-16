@@ -47,24 +47,30 @@ struct TrackView: View {
                                 )
                         }
 
-                        // Virtual 3D Cube Model View
-                        CubeSceneView(state: currentState, lastMove: lastMove, allowsCameraControl: true)
-                            .frame(
-                                width: showVirtualCubeExpanded ? 240 : 132,
-                                height: showVirtualCubeExpanded ? 240 : 132
-                            )
-                            .background(.ultraThinMaterial.opacity(0.85))
-                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .stroke(Color.white.opacity(0.14), lineWidth: 1)
-                            )
-                            .padding(12)
-                            .onTapGesture(count: 2) {
-                                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                                    showVirtualCubeExpanded.toggle()
-                                }
+                        // Virtual 3D Cube Model View following real-life orientation
+                        CubeSceneView(
+                            state: currentState,
+                            lastMove: lastMove,
+                            activeFrontFace: cameraManager.activeFrontFace,
+                            tiltEuler: cameraManager.cubeTiltEuler,
+                            allowsCameraControl: true
+                        )
+                        .frame(
+                            width: showVirtualCubeExpanded ? 240 : 132,
+                            height: showVirtualCubeExpanded ? 240 : 132
+                        )
+                        .background(.ultraThinMaterial.opacity(0.85))
+                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                        )
+                        .padding(12)
+                        .onTapGesture(count: 2) {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                showVirtualCubeExpanded.toggle()
                             }
+                        }
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
                     .overlay(
