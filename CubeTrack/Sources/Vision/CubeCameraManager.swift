@@ -24,7 +24,7 @@ struct CubeQuad: Equatable {
     var bottomRight: CGPoint
     var bottomLeft: CGPoint
 
-    static let defaultSquare = CubeQuad.centeredSquare(scale: 0.52, frameWidth: 720, frameHeight: 1280)
+    static let defaultSquare = CubeQuad.centeredSquare(scale: 0.52, frameWidth: 1080, frameHeight: 1920)
 
     static func centeredSquare(scale: CGFloat, frameWidth: CGFloat, frameHeight: CGFloat) -> CubeQuad {
         let minDim = min(frameWidth, frameHeight)
@@ -81,7 +81,6 @@ struct CubeQuad: Equatable {
             }
         }
 
-        // Fallback bilinear interpolation
         let topX = x0 + (x1 - x0) * u
         let topY = y0 + (y1 - y0) * u
         let botX = x3 + (x2 - x3) * u
@@ -121,7 +120,6 @@ struct CubeQuad: Equatable {
         return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
-    /// Estimates subtle 3D tilt (roll, pitch, yaw) from perspective foreshortening of the quad.
     func estimatedTiltEuler(frameWidth: CGFloat, frameHeight: CGFloat) -> (pitch: Float, yaw: Float, roll: Float) {
         let dx = (topRight.x - topLeft.x) * frameWidth
         let dy = (topRight.y - topLeft.y) * frameHeight
@@ -200,7 +198,7 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
         let req = VNDetectContoursRequest()
         req.contrastAdjustment = 1.65
         req.detectsDarkOnLight = true
-        req.maximumImageDimension = 320
+        req.maximumImageDimension = 512
         return req
     }()
 
@@ -215,6 +213,8 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
     private var lastConfirmedFace: [CubeColor]?
     private var candidateFace: [CubeColor]?
     private var candidateStreak = 0
+    private var pendingCenterColor: CubeColor?
+    private var centerColorStreak = 0
     private var lastMoveTimestamp: CFTimeInterval = 0
     private var frameCount = 0
     private var totalFrameIndex = 0
@@ -291,6 +291,8 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
             self.lastConfirmedFace = nil
             self.candidateFace = nil
             self.candidateStreak = 0
+            self.pendingCenterColor = nil
+            self.centerColorStreak = 0
             self.stateLock.unlock()
             DispatchQueue.main.async {
                 self.isFrontCamera = (nextPosition == .front)
@@ -306,6 +308,8 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
             self.lastConfirmedFace = nil
             self.candidateFace = nil
             self.candidateStreak = 0
+            self.pendingCenterColor = nil
+            self.centerColorStreak = 0
         }
         stateLock.unlock()
     }
@@ -340,7 +344,12 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
 
     private func configureSession(position: AVCaptureDevice.Position) {
         session.beginConfiguration()
-        session.sessionPreset = .hd1280x720
+        // Use full 1080p HD for crisp preview & accurate sticker sampling
+        if session.canSetSessionPreset(.hd1920x1080) {
+            session.sessionPreset = .hd1920x1080
+        } else {
+            session.sessionPreset = .hd1280x720
+        }
 
         for existing in session.inputs {
             session.removeInput(existing)
@@ -357,6 +366,13 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
         do {
             try device.lockForConfiguration()
             if let format = device.formats.first(where: { format in
+                let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+                return dims.width >= 1920 && format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 60 }
+            }) {
+                device.activeFormat = format
+                device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 60)
+                device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 60)
+            } else if let format = device.formats.first(where: { format in
                 format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 60 }
             }) {
                 device.activeFormat = format
@@ -448,6 +464,15 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         let detectedFrontFace = CubeFace.allCases.first { currentState.faceStickers($0)[4] == sampledFace[4] } ?? .front
         let tiltEuler = shouldFollow ? activeQuad.estimatedTiltEuler(frameWidth: width, frameHeight: height) : (Float(0), Float(0), Float(0))
 
+        // Center-lock hysteresis: prevent mid-turn edge pieces crossing (1,1) from corrupting the anchor
+        let observedCenter = sampledFace[4]
+        if observedCenter == pendingCenterColor {
+            centerColorStreak += 1
+        } else {
+            pendingCenterColor = observedCenter
+            centerColorStreak = 1
+        }
+
         var detectedMove: CubeMove?
         if sampledFace == candidateFace {
             candidateStreak += 1
@@ -461,7 +486,10 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             if isTracking {
                 if let previous = lastConfirmedFace, previous != stableFace, (now - lastMoveTimestamp) > 0.18 {
                     if previous[4] != stableFace[4] {
-                        lastConfirmedFace = stableFace
+                        // Only accept a whole-cube rotation if the new center color has been steady for >= 10 frames (~160ms)
+                        if centerColorStreak >= 10 {
+                            lastConfirmedFace = stableFace
+                        }
                     } else if let move = Self.matchMoveStrict(
                         from: currentState,
                         observedFace: stableFace,
@@ -744,7 +772,7 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         return count
     }
 
-    // MARK: - CIE LAB Quad Sampling (Logo-Safe)
+    // MARK: - Median Glare-Free & Logo-Safe Quad Sampling
 
     private static func sampleQuadGridColors(
         from pixelBuffer: CVPixelBuffer,
@@ -782,7 +810,7 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                 ]
 
                 var patchColors: [(r: Double, g: Double, b: Double, lum: Double)] = []
-                let radius = 4
+                let radius = max(4, width / 220)
 
                 for (u, v) in patchUVs {
                     let pt = quad.point(u: u, v: v)
@@ -817,11 +845,12 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                     patchColors.append((rAvg, gAvg, bAvg, lum))
                 }
 
-                let sorted = patchColors.sorted { $0.lum > $1.lum }
-                let topTwo = sorted.prefix(2)
-                let rFinal = topTwo.map(\.r).reduce(0, +) / Double(topTwo.count)
-                let gFinal = topTwo.map(\.g).reduce(0, +) / Double(topTwo.count)
-                let bFinal = topTwo.map(\.b).reduce(0, +) / Double(topTwo.count)
+                // Use middle-2 median patches (rejects both dark logo ink and bright specular glare)
+                let sorted = patchColors.sorted { $0.lum < $1.lum }
+                let medianTwo = sorted.count >= 4 ? Array(sorted[1...2]) : sorted
+                let rFinal = medianTwo.map(\.r).reduce(0, +) / Double(medianTwo.count)
+                let gFinal = medianTwo.map(\.g).reduce(0, +) / Double(medianTwo.count)
+                let bFinal = medianTwo.map(\.b).reduce(0, +) / Double(medianTwo.count)
 
                 let lab = LABColor.fromRGB(r: rFinal, g: gFinal, b: bFinal)
                 if row == 1 && col == 1 {
@@ -849,7 +878,8 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                 let dL = lab.l - ref.l
                 let da = lab.a - ref.a
                 let db = lab.b - ref.b
-                let dist = 0.25 * dL * dL + da * da + db * db
+                // Keep L* weight at 0.45 so bright Orange and darker Red separate cleanly
+                let dist = 0.45 * dL * dL + da * da + db * db
                 if dist < bestDist {
                     bestDist = dist
                     bestColor = color
@@ -879,12 +909,13 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         }
         if hue < 0 { hue += 360.0 }
 
+        // Refined Red vs Orange boundary: Red has lower green ratio & deeper hue (< 18 deg)
         switch hue {
-        case 0..<14, 335...360:
-            return .red
-        case 14..<42:
+        case 0..<18, 335...360:
+            return (g > r * 0.42 && lab.l > 58) ? .orange : .red
+        case 18..<44:
             return .orange
-        case 42..<78:
+        case 44..<78:
             return .yellow
         case 78..<165:
             return .green
