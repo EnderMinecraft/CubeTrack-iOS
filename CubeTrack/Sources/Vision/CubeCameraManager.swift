@@ -23,27 +23,28 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
     @Published var permissionDenied = false
     @Published var liveDetectedFace: [CubeColor] = Array(repeating: .white, count: 9)
     @Published var currentFPS: Double = 0
-    @Published var trackedCubeRect: CGRect = CGRect(x: 0.24, y: 0.24, width: 0.52, height: 0.52)
+    /// Normalized center (x, y) in [0, 1] and normalized width relative to min(frameWidth, frameHeight)
+    @Published var trackedCubeCenter: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    @Published var trackedCubeScale: CGFloat = 0.54
     @Published var isCubeDetected = false
     @Published var handPoints: [CGPoint] = []
     @Published var activeHandCount = 0
+    @Published var autoFollowCube = true
 
     let session = AVCaptureSession()
     private let videoQueue = DispatchQueue(label: "com.3nderdev.cubetrack.video", qos: .userInteractive)
     private let videoOutput = AVCaptureVideoDataOutput()
     private var isConfigured = false
 
-    // Callback invoked on MainActor when a stable move is detected in tracking mode
     var onMoveDetected: ((CubeMove) -> Void)?
 
-    // Vision requests (reused across frames on videoQueue)
     private lazy var rectangleRequest: VNDetectRectanglesRequest = {
         let req = VNDetectRectanglesRequest()
-        req.minimumAspectRatio = 0.65
-        req.maximumAspectRatio = 1.45
-        req.minimumSize = 0.14
-        req.quadratureTolerance = 25.0
-        req.minimumConfidence = 0.55
+        req.minimumAspectRatio = 0.72
+        req.maximumAspectRatio = 1.38
+        req.minimumSize = 0.25
+        req.quadratureTolerance = 20.0
+        req.minimumConfidence = 0.75
         req.maximumObservations = 1
         return req
     }()
@@ -65,10 +66,16 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
     private var totalFrameIndex = 0
     private var fpsTimerStart: CFTimeInterval = CACurrentMediaTime()
 
-    private var smoothedCubeRect = CGRect(x: 0.24, y: 0.24, width: 0.52, height: 0.52)
+    private var smoothedCenter = CGPoint(x: 0.5, y: 0.5)
+    private var smoothedScale: CGFloat = 0.54
     private var lastCubeDetectionTime: CFTimeInterval = 0
     private var latestHandPoints: [CGPoint] = []
     private var latestHandCount = 0
+    private var followCubeEnabled = true
+
+    // Per-color calibrated RGB centroids from scanned center stickers
+    private var calibratedRGB: [CubeColor: (r: Double, g: Double, b: Double)] = [:]
+    private var latestCenterSampleRGB: (r: Double, g: Double, b: Double) = (1, 1, 1)
 
     private let stateLock = NSLock()
 
@@ -133,6 +140,46 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
         stateLock.unlock()
     }
 
+    func calibrateCenterColor(for face: CubeFace) {
+        stateLock.lock()
+        calibratedRGB[face.defaultColor] = latestCenterSampleRGB
+        stateLock.unlock()
+    }
+
+    func clearCalibration() {
+        stateLock.lock()
+        calibratedRGB.removeAll()
+        stateLock.unlock()
+    }
+
+    func recenterTracking() {
+        stateLock.lock()
+        smoothedCenter = CGPoint(x: 0.5, y: 0.5)
+        smoothedScale = 0.54
+        stateLock.unlock()
+        DispatchQueue.main.async {
+            self.trackedCubeCenter = CGPoint(x: 0.5, y: 0.5)
+            self.trackedCubeScale = 0.54
+        }
+    }
+
+    func setAutoFollow(_ enabled: Bool) {
+        stateLock.lock()
+        followCubeEnabled = enabled
+        if !enabled {
+            smoothedCenter = CGPoint(x: 0.5, y: 0.5)
+            smoothedScale = 0.54
+        }
+        stateLock.unlock()
+        DispatchQueue.main.async {
+            self.autoFollowCube = enabled
+            if !enabled {
+                self.trackedCubeCenter = CGPoint(x: 0.5, y: 0.5)
+                self.trackedCubeScale = 0.54
+            }
+        }
+    }
+
     private func configureSession() {
         session.beginConfiguration()
         session.sessionPreset = .hd1280x720
@@ -192,31 +239,59 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         let now = CACurrentMediaTime()
         totalFrameIndex += 1
 
-        // 1. Alternate Vision cube rectangle detection & hand pose tracking to keep 60fps smooth
-        if totalFrameIndex % 2 == 0 {
-            detectCubeBounds(in: pixelBuffer, now: now)
-        } else {
-            detectHands(in: pixelBuffer)
-        }
-
-        let activeRect = smoothedCubeRect
-        let cubeFound = (now - lastCubeDetectionTime) < 0.75
-        let currentHands = latestHandPoints
-        let currentHandCount = latestHandCount
-
-        // 2. Compute per-cell hand occlusion and hand-side bias
-        let occludedCells = Self.computeOccludedCells(handPoints: currentHands, cubeRect: activeRect)
-        let handBias = Self.computeHandBias(handPoints: currentHands, cubeRect: activeRect)
-
-        // 3. Sample 3x3 stickers inside the tracked cube rect (ignoring center logo area)
-        let sampledFace = Self.sampleGridColors(from: pixelBuffer, normalizedRect: activeRect)
+        let width = CGFloat(CVPixelBufferGetWidth(pixelBuffer))
+        let height = CGFloat(CVPixelBufferGetHeight(pixelBuffer))
 
         stateLock.lock()
+        let shouldFollow = followCubeEnabled
+        let calibration = calibratedRGB
         let isTracking = trackingActive
         let currentState = trackedCubeState
         stateLock.unlock()
 
-        // 4. Temporal debouncing (2 agreeing frames for crisp responsiveness)
+        // 1. Run Vision rectangle detection (if auto-follow) and hand pose on alternating frames
+        if totalFrameIndex % 3 == 0, shouldFollow {
+            detectCubeBounds(in: pixelBuffer, frameWidth: width, frameHeight: height, now: now)
+        } else if totalFrameIndex % 3 == 1 {
+            detectHands(in: pixelBuffer)
+        }
+
+        stateLock.lock()
+        let centerNorm = smoothedCenter
+        let scaleNorm = smoothedScale
+        stateLock.unlock()
+
+        let cubeFound = (now - lastCubeDetectionTime) < 0.9
+        let currentHands = latestHandPoints
+        let currentHandCount = latestHandCount
+
+        // Convert square (centerNorm, scaleNorm) into exact pixel-space square ROI
+        let minDim = min(width, height)
+        let roiSidePx = scaleNorm * minDim
+        let roiRectNorm = CGRect(
+            x: (centerNorm.x * width - roiSidePx / 2) / width,
+            y: (centerNorm.y * height - roiSidePx / 2) / height,
+            width: roiSidePx / width,
+            height: roiSidePx / height
+        )
+
+        // 2. Compute per-cell hand occlusion and hand-side bias
+        let occludedCells = Self.computeOccludedCells(handPoints: currentHands, cubeRect: roiRectNorm)
+        let handBias = Self.computeHandBias(handPoints: currentHands, cubeRect: roiRectNorm)
+
+        // 3. Sample 3x3 stickers inside exact square pixel ROI (logo-safe peripheral sampling)
+        let (sampledFace, centerRGB) = Self.sampleSquareGridColors(
+            from: pixelBuffer,
+            centerNorm: centerNorm,
+            scaleNorm: scaleNorm,
+            calibration: calibration
+        )
+
+        stateLock.lock()
+        latestCenterSampleRGB = centerRGB
+        stateLock.unlock()
+
+        // 4. Temporal debouncing (3 agreeing frames to filter out mid-turn motion blur)
         var detectedMove: CubeMove?
         if sampledFace == candidateFace {
             candidateStreak += 1
@@ -225,11 +300,14 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             candidateStreak = 1
         }
 
-        if candidateStreak >= 2 {
+        if candidateStreak >= 3 {
             let stableFace = sampledFace
             if isTracking {
-                if let previous = lastConfirmedFace, previous != stableFace, (now - lastMoveTimestamp) > 0.14 {
-                    if let move = Self.matchMove(
+                if let previous = lastConfirmedFace, previous != stableFace, (now - lastMoveTimestamp) > 0.16 {
+                    if previous[4] != stableFace[4] {
+                        // Whole-cube rotation changed the front center sticker; re-anchor without false move
+                        lastConfirmedFace = stableFace
+                    } else if let move = Self.matchMove(
                         from: currentState,
                         observedFace: stableFace,
                         previousFace: previous,
@@ -260,7 +338,8 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.liveDetectedFace = sampledFace
-            self.trackedCubeRect = activeRect
+            self.trackedCubeCenter = centerNorm
+            self.trackedCubeScale = scaleNorm
             self.isCubeDetected = cubeFound
             self.handPoints = currentHands
             self.activeHandCount = currentHandCount
@@ -275,29 +354,36 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
 
     // MARK: - Vision Cube & Hand Detection
 
-    private func detectCubeBounds(in pixelBuffer: CVPixelBuffer, now: CFTimeInterval) {
+    private func detectCubeBounds(in pixelBuffer: CVPixelBuffer, frameWidth: CGFloat, frameHeight: CGFloat, now: CFTimeInterval) {
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
         do {
             try handler.perform([rectangleRequest])
             if let obs = rectangleRequest.results?.first {
-                // Convert Vision bottom-left origin to UI top-left origin and make square
                 let vb = obs.boundingBox
-                let side = max(vb.width, vb.height)
-                let cx = vb.midX
-                let cyTopLeft = 1.0 - vb.midY
-                let target = CGRect(
-                    x: min(max(0.05, cx - side / 2), 0.95 - side),
-                    y: min(max(0.05, cyTopLeft - side / 2), 0.95 - side),
-                    width: min(side, 0.85),
-                    height: min(side, 0.85)
+                let minDim = min(frameWidth, frameHeight)
+                let boxW = vb.width * frameWidth
+                let boxH = vb.height * frameHeight
+                let sidePx = max(boxW, boxH)
+                let newScale = sidePx / minDim
+
+                // Reject tiny single-sticker detections or huge background walls
+                guard newScale >= 0.30 && newScale <= 0.82 else { return }
+
+                let targetCenter = CGPoint(
+                    x: min(max(0.22, vb.midX), 0.78),
+                    y: min(max(0.20, 1.0 - vb.midY), 0.80)
                 )
-                let alpha: CGFloat = 0.28
-                smoothedCubeRect = CGRect(
-                    x: smoothedCubeRect.origin.x * (1 - alpha) + target.origin.x * alpha,
-                    y: smoothedCubeRect.origin.y * (1 - alpha) + target.origin.y * alpha,
-                    width: smoothedCubeRect.width * (1 - alpha) + target.width * alpha,
-                    height: smoothedCubeRect.height * (1 - alpha) + target.height * alpha
+
+                // Gentle EMA smoothing so reticle tracks smoothly without jitter
+                let alpha: CGFloat = 0.16
+                stateLock.lock()
+                smoothedCenter = CGPoint(
+                    x: smoothedCenter.x * (1 - alpha) + targetCenter.x * alpha,
+                    y: smoothedCenter.y * (1 - alpha) + targetCenter.y * alpha
                 )
+                smoothedScale = smoothedScale * (1 - alpha) + newScale * alpha
+                stateLock.unlock()
+
                 lastCubeDetectionTime = now
             }
         } catch {
@@ -317,8 +403,7 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
 
             for hand in observations {
                 for joint in joints {
-                    if let pt = try? hand.recognizedPoint(joint), pt.confidence > 0.35 {
-                        // Convert Vision bottom-left to UI top-left
+                    if let pt = try? hand.recognizedPoint(joint), pt.confidence > 0.40 {
                         points.append(CGPoint(x: pt.location.x, y: 1.0 - pt.location.y))
                     }
                 }
@@ -340,7 +425,7 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         let cellH = cubeRect.height / 3.0
 
         for pt in handPoints {
-            guard cubeRect.insetBy(dx: -0.02, dy: -0.02).contains(pt) else { continue }
+            guard cubeRect.contains(pt) else { continue }
             let col = min(2, max(0, Int((pt.x - cubeRect.minX) / cellW)))
             let row = min(2, max(0, Int((pt.y - cubeRect.minY) / cellH)))
             occluded[row * 3 + col] = true
@@ -384,7 +469,6 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             return nil
         }
 
-        // Check if current state (across any 90-deg in-plane tilt) already matches non-occluded cells
         for rot in 0..<4 {
             let current = state.faceStickers(targetFace, rotatedCW: rot)
             if mismatches(between: current, and: observedFace, occluded: occludedCells) == 0 {
@@ -392,7 +476,6 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             }
         }
 
-        // Ensure enough stickers actually changed from previousFace to avoid noise
         let changedCount = (0..<9).filter { !occludedCells[$0] && observedFace[$0] != previousFace[$0] }.count
         guard changedCount >= 2 else { return nil }
 
@@ -406,13 +489,11 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                 let bad = mismatches(between: candidate, and: observedFace, occluded: occludedCells)
                 let visibleCount = occludedCells.filter { !$0 }.count
 
-                // Allow 0 mismatches, or 1 mismatch if at least 7 stickers are visible
                 guard bad == 0 || (bad == 1 && visibleCount >= 7) else { continue }
 
                 var score = (9 - bad) * 10
                 if rot == 0 { score += 4 }
 
-                // Apply hand-tracking prior to break ties
                 switch (handBias, move.face) {
                 case (.right, .right), (.left, .left), (.top, .up), (.bottom, .down):
                     score += 3
@@ -438,15 +519,19 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         return count
     }
 
-    // MARK: - Logo-Safe Sticker Color Sampling
+    // MARK: - Exact Square Pixel-Space Sampling (Logo-Safe)
 
-    /// Samples 4 peripheral sub-patches inside each sticker cell (avoiding the center 40% where brand logos sit).
-    private static func sampleGridColors(from pixelBuffer: CVPixelBuffer, normalizedRect: CGRect) -> [CubeColor] {
+    private static func sampleSquareGridColors(
+        from pixelBuffer: CVPixelBuffer,
+        centerNorm: CGPoint,
+        scaleNorm: CGFloat,
+        calibration: [CubeColor: (r: Double, g: Double, b: Double)]
+    ) -> (colors: [CubeColor], centerRGB: (r: Double, g: Double, b: Double)) {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
         guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else {
-            return Array(repeating: .white, count: 9)
+            return (Array(repeating: .white, count: 9), (1, 1, 1))
         }
 
         let width = CVPixelBufferGetWidth(pixelBuffer)
@@ -454,21 +539,22 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
         let buffer = baseAddress.assumingMemoryBound(to: UInt8.self)
 
-        let startX = Int(normalizedRect.origin.x * CGFloat(width))
-        let startY = Int(normalizedRect.origin.y * CGFloat(height))
-        let roiW = max(30, Int(normalizedRect.width * CGFloat(width)))
-        let roiH = max(30, Int(normalizedRect.height * CGFloat(height)))
-        let cellW = roiW / 3
-        let cellH = roiH / 3
+        let roiSide = max(60, Int(scaleNorm * CGFloat(min(width, height))))
+        let centerX = Int(centerNorm.x * CGFloat(width))
+        let centerY = Int(centerNorm.y * CGFloat(height))
+        let startX = centerX - roiSide / 2
+        let startY = centerY - roiSide / 2
+        let cellSize = roiSide / 3
 
         var result: [CubeColor] = []
         result.reserveCapacity(9)
+        var centerSampleRGB: (r: Double, g: Double, b: Double) = (1, 1, 1)
 
         for row in 0..<3 {
             for col in 0..<3 {
-                let cx = startX + col * cellW + cellW / 2
-                let cy = startY + row * cellH + cellH / 2
-                let offset = max(4, min(cellW, cellH) / 4)
+                let cx = startX + col * cellSize + cellSize / 2
+                let cy = startY + row * cellSize + cellSize / 2
+                let offset = max(4, cellSize / 4)
 
                 // Sample 4 corner sub-patches of the sticker so a center logo is skipped
                 let patchCenters = [
@@ -479,7 +565,7 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                 ]
 
                 var patchColors: [(r: Double, g: Double, b: Double, lum: Double)] = []
-                let radius = max(2, min(cellW, cellH) / 12)
+                let radius = max(2, cellSize / 12)
 
                 for (pxCenter, pyCenter) in patchCenters {
                     var rSum: Double = 0
@@ -510,29 +596,52 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
                     patchColors.append((rAvg, gAvg, bAvg, lum))
                 }
 
-                // Use the brightest 2 patches (rejects dark logo ink or shadow edges)
                 let sorted = patchColors.sorted { $0.lum > $1.lum }
                 let topTwo = sorted.prefix(2)
                 let rFinal = topTwo.map(\.r).reduce(0, +) / Double(topTwo.count)
                 let gFinal = topTwo.map(\.g).reduce(0, +) / Double(topTwo.count)
                 let bFinal = topTwo.map(\.b).reduce(0, +) / Double(topTwo.count)
 
-                result.append(classifyRGB(r: rFinal, g: gFinal, b: bFinal))
+                if row == 1 && col == 1 {
+                    centerSampleRGB = (rFinal, gFinal, bFinal)
+                }
+
+                result.append(classifyRGB(r: rFinal, g: gFinal, b: bFinal, calibration: calibration))
             }
         }
 
-        return result
+        return (result, centerSampleRGB)
     }
 
-    /// Classifies normalized RGB [0, 1] into one of the 6 Rubik's Cube sticker colors using HSV + luminance.
-    private static func classifyRGB(r: Double, g: Double, b: Double) -> CubeColor {
+    private static func classifyRGB(
+        r: Double,
+        g: Double,
+        b: Double,
+        calibration: [CubeColor: (r: Double, g: Double, b: Double)]
+    ) -> CubeColor {
+        // Use calibrated nearest-neighbor if all 6 center colors were scanned
+        if calibration.count == 6 {
+            var bestColor: CubeColor = .white
+            var bestDist = Double.greatestFiniteMagnitude
+            for (color, ref) in calibration {
+                let dr = r - ref.r
+                let dg = g - ref.g
+                let db = b - ref.b
+                // Weighted perceptual RGB distance
+                let dist = 2.0 * dr * dr + 4.0 * dg * dg + 3.0 * db * db
+                if dist < bestDist {
+                    bestDist = dist
+                    bestColor = color
+                }
+            }
+            return bestColor
+        }
+
         let maxC = max(r, g, b)
         let minC = min(r, g, b)
         let delta = maxC - minC
-
         let saturation = maxC > 0.001 ? (delta / maxC) : 0.0
 
-        // Robust white check: low saturation & decent brightness (prevents cool-lit white from becoming blue)
         if (saturation < 0.28 && maxC > 0.38) || (minC > 0.45 && saturation < 0.36) {
             return .white
         }

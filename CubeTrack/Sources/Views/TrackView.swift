@@ -40,7 +40,8 @@ struct TrackView: View {
                                     CameraReticleOverlay(
                                         detectedColors: cameraManager.liveDetectedFace,
                                         isTracking: mode == .tracking,
-                                        trackedRect: cameraManager.trackedCubeRect,
+                                        trackedCenter: cameraManager.trackedCubeCenter,
+                                        trackedScale: cameraManager.trackedCubeScale,
                                         isCubeDetected: cameraManager.isCubeDetected,
                                         handPoints: cameraManager.handPoints
                                     )
@@ -134,8 +135,8 @@ struct TrackView: View {
             .clipShape(Capsule())
             .overlay(Capsule().stroke(Color.white.opacity(0.08), lineWidth: 1))
 
-            if cameraManager.isCubeDetected {
-                Text("CUBE LOCK")
+            if cameraManager.isCubeDetected && cameraManager.autoFollowCube {
+                Text("LOCK")
                     .font(.system(.caption2, design: .monospaced).weight(.semibold))
                     .foregroundColor(.green)
                     .padding(.horizontal, 8)
@@ -160,6 +161,17 @@ struct TrackView: View {
                 Text(String(format: "%.0f FPS", cameraManager.currentFPS))
                     .font(.system(.caption2, design: .monospaced))
                     .foregroundColor(.secondary)
+            }
+
+            Button {
+                cameraManager.setAutoFollow(!cameraManager.autoFollowCube)
+            } label: {
+                Image(systemName: cameraManager.autoFollowCube ? "scope" : "lock.fill")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(cameraManager.autoFollowCube ? .cyan : .white.opacity(0.75))
+                    .padding(8)
+                    .background(Color(white: 0.10))
+                    .clipShape(Circle())
             }
 
             Button {
@@ -403,11 +415,14 @@ struct TrackView: View {
 
     private func startInitialScan() {
         resetAll()
+        cameraManager.clearCalibration()
         mode = .scanningInitial(faceIndex: 0)
     }
 
     private func captureScannedFace(at index: Int) {
         let face = scanOrder[index]
+        cameraManager.calibrateCenterColor(for: face)
+
         var updated = initialState
         updated.setFace(face, colors: cameraManager.liveDetectedFace)
         initialState = updated
