@@ -163,6 +163,20 @@ struct CubeState: Codable, Equatable, Hashable {
         return Array(stickers[start..<(start + 9)])
     }
 
+    /// Returns a 90-degree rotated copy of a face's 3x3 sticker array (turns in {0,1,2,3}).
+    func faceStickers(_ face: CubeFace, rotatedCW turns: Int) -> [CubeColor] {
+        var grid = faceStickers(face)
+        let t = ((turns % 4) + 4) % 4
+        for _ in 0..<t {
+            grid = [
+                grid[6], grid[3], grid[0],
+                grid[7], grid[4], grid[1],
+                grid[8], grid[5], grid[2]
+            ]
+        }
+        return grid
+    }
+
     mutating func setFace(_ face: CubeFace, colors: [CubeColor]) {
         guard colors.count == 9 else { return }
         let start = face.baseIndex
@@ -224,22 +238,16 @@ struct CubeState: Codable, Equatable, Hashable {
 
         switch face {
         case .up:
-            // R -> F -> L -> B -> R
             cycle([9, 10, 11], [18, 19, 20], [36, 37, 38], [45, 46, 47])
         case .down:
-            // L -> F -> R -> B -> L
             cycle([42, 43, 44], [24, 25, 26], [15, 16, 17], [51, 52, 53])
         case .right:
-            // F -> U -> B -> D -> F
             cycle([20, 23, 26], [2, 5, 8], [51, 48, 45], [29, 32, 35])
         case .left:
-            // U -> F -> D -> B -> U
             cycle([0, 3, 6], [18, 21, 24], [27, 30, 33], [53, 50, 47])
         case .front:
-            // U -> R -> D -> L -> U
             cycle([6, 7, 8], [9, 12, 15], [29, 28, 27], [44, 41, 38])
         case .back:
-            // U -> L -> D -> R -> U
             cycle([2, 1, 0], [36, 39, 42], [33, 34, 35], [17, 14, 11])
         }
 
@@ -259,7 +267,6 @@ struct CubeState: Codable, Equatable, Hashable {
         return (CubeState.solved.applying(moves), moves)
     }
 
-    /// CFOP milestone checks (assuming standard D-bottom or center-relative colors)
     var isCrossSolved: Bool {
         let dCenter = stickers[CubeFace.down.baseIndex + 4]
         let fCenter = stickers[CubeFace.front.baseIndex + 4]
@@ -302,7 +309,7 @@ struct CubeState: Codable, Equatable, Hashable {
 struct MoveEvent: Codable, Identifiable, Equatable {
     let id: UUID
     let move: CubeMove
-    let timestamp: TimeInterval // seconds since solve start
+    let timestamp: TimeInterval
     let stepDuration: TimeInterval
     let stateAfter: CubeState
 

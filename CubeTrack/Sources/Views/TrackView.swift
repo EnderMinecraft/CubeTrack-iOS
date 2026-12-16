@@ -39,7 +39,10 @@ struct TrackView: View {
                                 .overlay(
                                     CameraReticleOverlay(
                                         detectedColors: cameraManager.liveDetectedFace,
-                                        isTracking: mode == .tracking
+                                        isTracking: mode == .tracking,
+                                        trackedRect: cameraManager.trackedCubeRect,
+                                        isCubeDetected: cameraManager.isCubeDetected,
+                                        handPoints: cameraManager.handPoints
                                     )
                                 )
                         }
@@ -116,7 +119,7 @@ struct TrackView: View {
     // MARK: - Subviews
 
     private var headerBar: some View {
-        HStack {
+        HStack(spacing: 8) {
             HStack(spacing: 8) {
                 Circle()
                     .fill(statusColor)
@@ -130,6 +133,26 @@ struct TrackView: View {
             .background(Color(white: 0.10))
             .clipShape(Capsule())
             .overlay(Capsule().stroke(Color.white.opacity(0.08), lineWidth: 1))
+
+            if cameraManager.isCubeDetected {
+                Text("CUBE LOCK")
+                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                    .foregroundColor(.green)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.green.opacity(0.14))
+                    .clipShape(Capsule())
+            }
+
+            if cameraManager.activeHandCount > 0 {
+                Label("\(cameraManager.activeHandCount)", systemImage: "hand.raised.fill")
+                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                    .foregroundColor(.cyan)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.cyan.opacity(0.14))
+                    .clipShape(Capsule())
+            }
 
             Spacer()
 
