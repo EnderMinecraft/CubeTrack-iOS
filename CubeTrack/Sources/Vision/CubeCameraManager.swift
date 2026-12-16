@@ -106,14 +106,12 @@ final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
 
     var onMoveDetected: ((CubeMove) -> Void)?
 
-    private lazy var rectangleRequest: VNDetectRectanglesRequest = {
-        let req = VNDetectRectanglesRequest()
-        req.minimumAspectRatio = 0.72
-        req.maximumAspectRatio = 1.38
-        req.minimumSize = 0.28
-        req.quadratureTolerance = 25.0
-        req.minimumConfidence = 0.75
-        req.maximumObservations = 2
+    /// Karpathy-inspired edge/contour detector: finds the 3x3 sticker tile lattice rather than generic background rectangles
+    private lazy var contourRequest: VNDetectContoursRequest = {
+        let req = VNDetectContoursRequest()
+        req.contrastAdjustment = 1.6
+        req.detectsDarkOnLight = true
+        req.maximumImageDimension = 320
         return req
     }()
 
@@ -303,10 +301,10 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         let currentState = trackedCubeState
         stateLock.unlock()
 
-        // 1. Run Vision 4-corner quad detection & hand pose on alternating frames
-        if totalFrameIndex % 4 == 0, shouldFollow, isTracking {
-            detectCubeQuad(in: pixelBuffer, frameWidth: width, frameHeight: height, now: now)
-        } else if totalFrameIndex % 4 == 2 {
+        // 1. Karpathy-style 3x3 sticker contour-lattice localization & hand pose on alternating frames
+        if totalFrameIndex % 3 == 0, shouldFollow {
+            detectCubeLattice(in: pixelBuffer, frameWidth: width, frameHeight: height, now: now)
+        } else if totalFrameIndex % 3 == 1 {
             detectHands(in: pixelBuffer)
         }
 
@@ -323,7 +321,7 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         let occludedCells = Self.computeOccludedCells(handPoints: currentHands, cubeRect: boundsRect)
         let handBias = Self.computeHandBias(handPoints: currentHands, cubeRect: boundsRect)
 
-        // 3. Sample 3x3 stickers inside the perspective quad (logo-safe peripheral sampling)
+        // 3. Sample 3x3 stickers inside the localized quad (logo-safe peripheral sampling)
         let (sampledFace, centerRGB) = Self.sampleQuadGridColors(
             from: pixelBuffer,
             quad: activeQuad,
@@ -393,62 +391,112 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         }
     }
 
-    // MARK: - Vision 4-Corner Perspective Quad & Hand Detection
+    // MARK: - Karpathy-Style 3x3 Sticker Contour-Lattice Detection
 
-    private func detectCubeQuad(in pixelBuffer: CVPixelBuffer, frameWidth: CGFloat, frameHeight: CGFloat, now: CFTimeInterval) {
+    private func detectCubeLattice(in pixelBuffer: CVPixelBuffer, frameWidth: CGFloat, frameHeight: CGFloat, now: CFTimeInterval) {
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
         do {
-            try handler.perform([rectangleRequest])
-            guard let results = rectangleRequest.results, !results.isEmpty else { return }
+            try handler.perform([contourRequest])
+            guard let obs = contourRequest.results?.first else { return }
 
-            let minDim = min(frameWidth, frameHeight)
-            let bestObs = results.min { a, b in
-                let da = hypot(a.boundingBox.midX - smoothedQuad.center.x, (1 - a.boundingBox.midY) - smoothedQuad.center.y)
-                let db = hypot(b.boundingBox.midX - smoothedQuad.center.x, (1 - b.boundingBox.midY) - smoothedQuad.center.y)
-                return da < db
+            // Collect sticker-sized square contours in top-left normalized coordinates
+            var tileBoxes: [CGRect] = []
+            collectStickerContours(from: obs.topLevelContours, frameWidth: frameWidth, frameHeight: frameHeight, into: &tileBoxes)
+            guard tileBoxes.count >= 5 else { return }
+
+            // Cluster equal-sized tiles into a 3x3 lattice
+            var bestCluster: [CGRect] = []
+            var bestScore: CGFloat = -1
+
+            for seed in tileBoxes {
+                let maxSpanX = seed.width * 3.8
+                let maxSpanY = seed.height * 3.8
+                let cluster = tileBoxes.filter { other in
+                    let sizeRatio = other.width / max(0.001, seed.width)
+                    let dx = abs(other.midX - seed.midX)
+                    let dy = abs(other.midY - seed.midY)
+                    return sizeRatio >= 0.65 && sizeRatio <= 1.50 && dx <= maxSpanX && dy <= maxSpanY
+                }
+                guard cluster.count >= 5 else { continue }
+
+                let minX = cluster.map(\.minX).min() ?? 0
+                let maxX = cluster.map(\.maxX).max() ?? 0
+                let minY = cluster.map(\.minY).min() ?? 0
+                let maxY = cluster.map(\.maxY).max() ?? 0
+                let spanW = maxX - minX
+                let spanH = maxY - minY
+
+                // Verify the cluster spans ~3 tiles in both axes
+                let tilesWide = spanW / max(0.001, seed.width)
+                let tilesHigh = spanH / max(0.001, seed.height)
+                guard tilesWide >= 2.2 && tilesWide <= 4.1 && tilesHigh >= 2.2 && tilesHigh <= 4.1 else { continue }
+
+                let score = CGFloat(cluster.count) * 10.0 - abs(tilesWide - 3.0) * 3.0 - abs(tilesHigh - 3.0) * 3.0
+                if score > bestScore {
+                    bestScore = score
+                    bestCluster = cluster
+                }
             }
 
-            guard let obs = bestObs else { return }
+            guard !bestCluster.isEmpty else { return }
 
-            // Convert Vision bottom-left corners to UI top-left corners
+            let minX = bestCluster.map(\.minX).min() ?? 0.24
+            let maxX = bestCluster.map(\.maxX).max() ?? 0.76
+            let minY = bestCluster.map(\.minY).min() ?? 0.35
+            let maxY = bestCluster.map(\.maxY).max() ?? 0.65
+
             let candidate = CubeQuad(
-                topLeft: CGPoint(x: obs.topLeft.x, y: 1.0 - obs.topLeft.y),
-                topRight: CGPoint(x: obs.topRight.x, y: 1.0 - obs.topRight.y),
-                bottomRight: CGPoint(x: obs.bottomRight.x, y: 1.0 - obs.bottomRight.y),
-                bottomLeft: CGPoint(x: obs.bottomLeft.x, y: 1.0 - obs.bottomLeft.y)
+                topLeft: CGPoint(x: minX, y: minY),
+                topRight: CGPoint(x: maxX, y: minY),
+                bottomRight: CGPoint(x: maxX, y: maxY),
+                bottomLeft: CGPoint(x: minX, y: maxY)
             )
 
-            // Validate pixel-space edge lengths (reject single stickers or background walls)
-            let topEdgePx = hypot((candidate.topRight.x - candidate.topLeft.x) * frameWidth, (candidate.topRight.y - candidate.topLeft.y) * frameHeight)
-            let leftEdgePx = hypot((candidate.bottomLeft.x - candidate.topLeft.x) * frameWidth, (candidate.bottomLeft.y - candidate.topLeft.y) * frameHeight)
-            let minScale = min(topEdgePx, leftEdgePx) / minDim
-            let maxScale = max(topEdgePx, leftEdgePx) / minDim
-            guard minScale >= 0.30 && maxScale <= 0.78 else { return }
-
-            // Require 2 consistent detections before moving
-            if let prev = pendingQuad {
-                if candidate.maxCornerDelta(to: prev) > 0.08 {
-                    pendingQuad = candidate
-                    return
-                }
-            } else {
+            // 2-frame consistency + 1.5% deadzone
+            if let prev = pendingQuad, candidate.maxCornerDelta(to: prev) > 0.08 {
                 pendingQuad = candidate
                 return
             }
             pendingQuad = candidate
 
-            // Deadzone to eliminate sub-1.6% corner jitter
-            if candidate.maxCornerDelta(to: smoothedQuad) < 0.016 {
+            if candidate.maxCornerDelta(to: smoothedQuad) < 0.015 {
                 lastCubeDetectionTime = now
                 return
             }
 
             stateLock.lock()
-            smoothedQuad = smoothedQuad.interpolated(toward: candidate, alpha: 0.16)
+            smoothedQuad = smoothedQuad.interpolated(toward: candidate, alpha: 0.20)
             stateLock.unlock()
             lastCubeDetectionTime = now
         } catch {
             // Keep previous smoothed quad
+        }
+    }
+
+    private func collectStickerContours(
+        from contours: [VNContour],
+        frameWidth: CGFloat,
+        frameHeight: CGFloat,
+        into output: inout [CGRect],
+        depth: Int = 0
+    ) {
+        guard depth <= 2 else { return }
+        for contour in contours {
+            let bb = contour.normalizedPath.boundingBox
+            let pxW = bb.width * frameWidth
+            let pxH = bb.height * frameHeight
+            let minDim = min(frameWidth, frameHeight)
+            let relSize = pxW / minDim
+            let aspect = pxW / max(1, pxH)
+
+            if relSize >= 0.06 && relSize <= 0.24 && aspect >= 0.65 && aspect <= 1.55 {
+                // Convert Vision bottom-left to UI top-left
+                let rect = CGRect(x: bb.minX, y: 1.0 - bb.maxY, width: bb.width, height: bb.height)
+                output.append(rect)
+            }
+            if !contour.childContours.isEmpty {
+                collectStickerContours(from: contour.childContours, frameWidth: frameWidth, frameHeight: frameHeight, into: &output, depth: depth + 1)
+            }
         }
     }
 
@@ -580,7 +628,7 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         return count
     }
 
-    // MARK: - Perspective Quad Sampling (Logo-Safe)
+    // MARK: - Quad Sampling (Logo-Safe)
 
     private static func sampleQuadGridColors(
         from pixelBuffer: CVPixelBuffer,
