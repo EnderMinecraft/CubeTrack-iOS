@@ -40,8 +40,7 @@ struct TrackView: View {
                                     CameraReticleOverlay(
                                         detectedColors: cameraManager.liveDetectedFace,
                                         isTracking: mode == .tracking,
-                                        trackedCenter: cameraManager.trackedCubeCenter,
-                                        trackedScale: cameraManager.trackedCubeScale,
+                                        trackedQuad: cameraManager.trackedQuad,
                                         isCubeDetected: cameraManager.isCubeDetected,
                                         handPoints: cameraManager.handPoints
                                     )
