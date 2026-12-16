@@ -163,6 +163,17 @@ struct TrackView: View {
             }
 
             Button {
+                cameraManager.switchCamera()
+            } label: {
+                Image(systemName: "arrow.triangle.2.circlepath.camera")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(cameraManager.isFrontCamera ? .cyan : .white.opacity(0.75))
+                    .padding(8)
+                    .background(Color(white: 0.10))
+                    .clipShape(Circle())
+            }
+
+            Button {
                 cameraManager.setAutoFollow(!cameraManager.autoFollowCube)
             } label: {
                 Image(systemName: cameraManager.autoFollowCube ? "scope" : "lock.fill")
@@ -204,7 +215,7 @@ struct TrackView: View {
                         .font(.caption)
                         .foregroundColor(.cyan)
                 } else {
-                    Text(mode == .tracking ? "Tracking live moves..." : "Scan initial state or scramble to begin")
+                    Text(mode == .tracking ? "Tracking live moves..." : "Scan initial state, track solved, or scramble")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -311,11 +322,23 @@ struct TrackView: View {
                 Button {
                     startInitialScan()
                 } label: {
-                    Label("Scan Initial", systemImage: "viewfinder")
+                    Label("Scan", systemImage: "viewfinder")
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 13)
                         .background(Color.white)
+                        .foregroundColor(.black)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+
+                Button {
+                    beginTracking(with: .solved)
+                } label: {
+                    Label("Track", systemImage: "play.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(Color.cyan)
                         .foregroundColor(.black)
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
@@ -452,7 +475,7 @@ struct TrackView: View {
         initialState = state
         currentState = state
         mode = .tracking
-        cameraManager.updateTrackedState(state, isTracking: true)
+        cameraManager.updateTrackedState(state, isTracking: true, resetAnchor: true)
     }
 
     private func handleMove(_ move: CubeMove) {
@@ -484,7 +507,7 @@ struct TrackView: View {
             stateAfter: nextState
         )
         events.append(event)
-        cameraManager.updateTrackedState(nextState, isTracking: true)
+        cameraManager.updateTrackedState(nextState, isTracking: true, resetAnchor: false)
 
         if nextState.isSolved {
             finishSolve(totalDuration: max(timestamp, 0.01))
@@ -493,7 +516,7 @@ struct TrackView: View {
 
     private func finishSolve(totalDuration: TimeInterval) {
         mode = .idle
-        cameraManager.updateTrackedState(currentState, isTracking: false)
+        cameraManager.updateTrackedState(currentState, isTracking: false, resetAnchor: true)
         UINotificationFeedbackGenerator().notificationOccurred(.success)
 
         let rawMoves = events.map(\.move)
@@ -524,6 +547,6 @@ struct TrackView: View {
         elapsedTime = 0
         solveStartTime = nil
         lastMoveTime = nil
-        cameraManager.updateTrackedState(.solved, isTracking: false)
+        cameraManager.updateTrackedState(.solved, isTracking: false, resetAnchor: true)
     }
 }
