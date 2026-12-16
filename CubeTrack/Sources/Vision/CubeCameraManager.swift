@@ -9,8 +9,7 @@ enum TrackingMode: Equatable {
     case tracking
 }
 
-@MainActor
-final class CubeCameraManager: NSObject, ObservableObject {
+final class CubeCameraManager: NSObject, ObservableObject, @unchecked Sendable {
     @Published var isSessionRunning = false
     @Published var permissionDenied = false
     @Published var liveDetectedFace: [CubeColor] = Array(repeating: .white, count: 9)
@@ -24,7 +23,7 @@ final class CubeCameraManager: NSObject, ObservableObject {
     // Callback invoked on MainActor when a stable move is detected in tracking mode
     var onMoveDetected: ((CubeMove) -> Void)?
 
-    // State reference used by the video queue for move matching
+    // State accessed on videoQueue / guarded by stateLock
     private var trackedCubeState: CubeState = .solved
     private var trackingActive = false
     private var lastConfirmedFace: [CubeColor]?
@@ -42,7 +41,7 @@ final class CubeCameraManager: NSObject, ObservableObject {
             startSession()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                Task { @MainActor in
+                DispatchQueue.main.async {
                     if granted {
                         self?.startSession()
                     } else {
@@ -51,7 +50,9 @@ final class CubeCameraManager: NSObject, ObservableObject {
                 }
             }
         default:
-            permissionDenied = true
+            DispatchQueue.main.async {
+                self.permissionDenied = true
+            }
         }
     }
 
@@ -63,8 +64,9 @@ final class CubeCameraManager: NSObject, ObservableObject {
             }
             if !self.session.isRunning {
                 self.session.startRunning()
-                Task { @MainActor in
-                    self.isSessionRunning = self.session.isRunning
+                let running = self.session.isRunning
+                DispatchQueue.main.async {
+                    self.isSessionRunning = running
                 }
             }
         }
@@ -75,7 +77,7 @@ final class CubeCameraManager: NSObject, ObservableObject {
             guard let self else { return }
             if self.session.isRunning {
                 self.session.stopRunning()
-                Task { @MainActor in
+                DispatchQueue.main.async {
                     self.isSessionRunning = false
                 }
             }
@@ -144,7 +146,7 @@ final class CubeCameraManager: NSObject, ObservableObject {
 }
 
 extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
-    nonisolated func captureOutput(
+    func captureOutput(
         _ output: AVCaptureOutput,
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
@@ -194,7 +196,7 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             fpsTimerStart = now
         }
 
-        Task { @MainActor [weak self] in
+        DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.liveDetectedFace = sampledFace
             if let fps = computedFPS {
@@ -206,7 +208,7 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         }
     }
 
-    private nonisolated static func matchMove(from state: CubeState, observedFace: [CubeColor]) -> CubeMove? {
+    private static func matchMove(from state: CubeState, observedFace: [CubeColor]) -> CubeMove? {
         let centerColor = observedFace[4]
         guard let targetFace = CubeFace.allCases.first(where: { state.faceStickers($0)[4] == centerColor }) else {
             return nil
@@ -225,7 +227,7 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     /// Samples a 3x3 grid in the central square ROI of the BGRA pixel buffer.
-    private nonisolated static func sampleCenterGridColors(from pixelBuffer: CVPixelBuffer) -> [CubeColor] {
+    private static func sampleCenterGridColors(from pixelBuffer: CVPixelBuffer) -> [CubeColor] {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
@@ -284,7 +286,7 @@ extension CubeCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     /// Classifies normalized RGB [0, 1] into one of the 6 Rubik's Cube sticker colors using HSV.
-    private nonisolated static func classifyRGB(r: Double, g: Double, b: Double) -> CubeColor {
+    private static func classifyRGB(r: Double, g: Double, b: Double) -> CubeColor {
         let maxC = max(r, g, b)
         let minC = min(r, g, b)
         let delta = maxC - minC

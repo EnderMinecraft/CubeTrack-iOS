@@ -137,9 +137,9 @@ struct CubeSceneView: UIViewRepresentable {
             let base: Float
             switch move.face {
             case .up, .right, .front:
-                base = -.pi / 2
+                base = -Float.pi / 2
             case .down, .left, .back:
-                base = .pi / 2
+                base = Float.pi / 2
             }
             let multiplier: Float = move.quarterTurns == 2 ? 2.0 : (move.quarterTurns == 3 ? -1.0 : 1.0)
             return base * multiplier
@@ -166,12 +166,12 @@ struct CubeSceneView: UIViewRepresentable {
             if y == 1 {
                 let idx = (z + 1) * 3 + (x + 1)
                 let color = state.stickers[CubeFace.up.baseIndex + idx]
-                cubie.addChildNode(makeStickerNode(color: color, position: SCNVector3(0, stickerOffset, 0), euler: SCNVector3(-.pi / 2, 0, 0)))
+                cubie.addChildNode(makeStickerNode(color: color, position: SCNVector3(0, stickerOffset, 0), euler: SCNVector3(-Float.pi / 2, 0, 0)))
             }
             if y == -1 {
                 let idx = (1 - z) * 3 + (x + 1)
                 let color = state.stickers[CubeFace.down.baseIndex + idx]
-                cubie.addChildNode(makeStickerNode(color: color, position: SCNVector3(0, -stickerOffset, 0), euler: SCNVector3(.pi / 2, 0, 0)))
+                cubie.addChildNode(makeStickerNode(color: color, position: SCNVector3(0, -stickerOffset, 0), euler: SCNVector3(Float.pi / 2, 0, 0)))
             }
             if z == 1 {
                 let idx = (1 - y) * 3 + (x + 1)
@@ -181,17 +181,17 @@ struct CubeSceneView: UIViewRepresentable {
             if z == -1 {
                 let idx = (1 - y) * 3 + (1 - x)
                 let color = state.stickers[CubeFace.back.baseIndex + idx]
-                cubie.addChildNode(makeStickerNode(color: color, position: SCNVector3(0, 0, -stickerOffset), euler: SCNVector3(0, .pi, 0)))
+                cubie.addChildNode(makeStickerNode(color: color, position: SCNVector3(0, 0, -stickerOffset), euler: SCNVector3(0, Float.pi, 0)))
             }
             if x == 1 {
                 let idx = (1 - y) * 3 + (1 - z)
                 let color = state.stickers[CubeFace.right.baseIndex + idx]
-                cubie.addChildNode(makeStickerNode(color: color, position: SCNVector3(stickerOffset, 0, 0), euler: SCNVector3(0, .pi / 2, 0)))
+                cubie.addChildNode(makeStickerNode(color: color, position: SCNVector3(stickerOffset, 0, 0), euler: SCNVector3(0, Float.pi / 2, 0)))
             }
             if x == -1 {
                 let idx = (1 - y) * 3 + (z + 1)
                 let color = state.stickers[CubeFace.left.baseIndex + idx]
-                cubie.addChildNode(makeStickerNode(color: color, position: SCNVector3(-stickerOffset, 0, 0), euler: SCNVector3(0, -.pi / 2, 0)))
+                cubie.addChildNode(makeStickerNode(color: color, position: SCNVector3(-stickerOffset, 0, 0), euler: SCNVector3(0, -Float.pi / 2, 0)))
             }
         }
     }
